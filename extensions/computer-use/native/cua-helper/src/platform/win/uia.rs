@@ -64,11 +64,44 @@ pub struct StoredRef {
     pub element: IUIAutomationElement,
 }
 
+#[derive(Clone, Copy)]
+pub struct SampleLimits {
+    pub depth: usize,
+    pub elements: usize,
+}
+
+impl Default for SampleLimits {
+    fn default() -> Self {
+        Self {
+            depth: crate::protocol::DEFAULT_UIA_DEPTH,
+            elements: 150,
+        }
+    }
+}
+
 /// An unpublished sample cannot invalidate a caller's refs or advance its diff baseline.
 #[derive(Default)]
 pub struct Sample {
     pub entries: Vec<(UiElement, StoredRef)>,
     pub truncated: usize,
+    pub limits: SampleLimits,
+}
+
+impl Sample {
+    fn edge(
+        &mut self,
+        result: windows::core::Result<IUIAutomationElement>,
+    ) -> Option<IUIAutomationElement> {
+        // windows-rs maps a successful null COM interface (no child/sibling) to Error::empty().
+        match result {
+            Ok(element) => Some(element),
+            Err(e) if e.code() == windows::core::Error::empty().code() => None,
+            Err(_) => {
+                self.truncated += 1;
+                None
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -76,15 +109,31 @@ pub struct PublishedView {
     pub refs: HashMap<String, StoredRef>,
     next_ref_num: u64,
     previous: Vec<UiElement>,
+    window_id: String,
+    limits: SampleLimits,
+    pub incomplete: bool,
 }
 
 impl PublishedView {
     pub fn invalidate(&mut self) {
         self.refs.clear();
         self.previous.clear();
+        self.window_id.clear();
+        self.incomplete = true;
     }
 
-    pub fn publish(&mut self, sample: Sample) -> Vec<UiElement> {
+    pub fn limits_for(&self, window_id: &str) -> SampleLimits {
+        if self.window_id == window_id {
+            self.limits
+        } else {
+            SampleLimits::default()
+        }
+    }
+
+    pub fn publish(&mut self, sample: Sample, window_id: &str) -> Vec<UiElement> {
+        self.window_id = window_id.to_owned();
+        self.limits = sample.limits;
+        self.incomplete = sample.truncated != 0;
         let mut elements = Vec::with_capacity(sample.entries.len());
         self.refs.clear();
         for (mut el, stored) in sample.entries {
@@ -251,8 +300,7 @@ impl UiaContext {
         &self,
         hwnd: HWND,
         win_info: &WindowInfo,
-        max_depth: usize,
-        max_elements: usize,
+        limits: SampleLimits,
         cancel: &AtomicBool,
     ) -> Result<Sample, HelperError> {
         const MAX_VISITED_NODES: usize = 3000;
@@ -279,7 +327,10 @@ impl UiaContext {
             let mut queue: VecDeque<(IUIAutomationElement, usize, usize)> = VecDeque::new();
             queue.push_back((root, 0, 0));
 
-            let mut sample = Sample::default();
+            let mut sample = Sample {
+                limits,
+                ..Default::default()
+            };
             let mut visited = 0usize;
 
             while let Some((el, sem_depth, raw_depth)) = queue.pop_front() {
@@ -290,18 +341,9 @@ impl UiaContext {
                     ));
                 }
                 visited += 1;
-                if visited > MAX_VISITED_NODES {
-                    sample.truncated += queue.len() + 1;
-                    break;
-                }
-
-                let first_child = if raw_depth < MAX_RAW_DEPTH && visited < MAX_VISITED_NODES {
-                    walker
-                        .GetFirstChildElementBuildCache(&el, &self.cache_req)
-                        .ok()
-                } else {
-                    None
-                };
+                // Look one edge ahead: reaching a limit at a leaf is still a complete walk.
+                let first_child =
+                    sample.edge(walker.GetFirstChildElementBuildCache(&el, &self.cache_req));
                 let has_children = first_child.is_some();
 
                 let is_wrapper = if raw_depth == 0 {
@@ -314,7 +356,7 @@ impl UiaContext {
                     && !is_wrapper
                     && let Some(entry) = self.extract_cached_element(&el, hwnd, win_info)
                 {
-                    if sample.entries.len() < max_elements {
+                    if sample.entries.len() < limits.elements {
                         sample.entries.push(entry);
                     } else {
                         sample.truncated += 1;
@@ -333,29 +375,27 @@ impl UiaContext {
                     sem_depth + 1
                 };
 
-                if next_sem_depth <= max_depth
-                    && raw_depth < MAX_RAW_DEPTH
-                    && visited < MAX_VISITED_NODES
-                    && let Some(mut child) = first_child
-                {
-                    let mut siblings = 0usize;
-                    loop {
-                        if cancel.load(Ordering::SeqCst) {
-                            return Err(HelperError::new(
-                                "unavailable",
-                                "UIA snapshot cancelled in flight.",
-                            ));
-                        }
-                        queue.push_back((child.clone(), next_sem_depth, raw_depth + 1));
-                        siblings += 1;
-                        if siblings >= 256 || visited + queue.len() >= MAX_VISITED_NODES {
-                            break;
-                        }
-                        match walker.GetNextSiblingElementBuildCache(&child, &self.cache_req) {
-                            Ok(next) => child = next,
-                            Err(_) => break,
-                        }
+                let mut next = first_child;
+                let mut siblings = 0;
+                while let Some(child) = next {
+                    if next_sem_depth > limits.depth
+                        || raw_depth >= MAX_RAW_DEPTH
+                        || siblings >= 256
+                        || visited + queue.len() >= MAX_VISITED_NODES
+                    {
+                        sample.truncated += 1;
+                        break;
                     }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(HelperError::new(
+                            "unavailable",
+                            "UIA snapshot cancelled in flight.",
+                        ));
+                    }
+                    next = sample
+                        .edge(walker.GetNextSiblingElementBuildCache(&child, &self.cache_req));
+                    queue.push_back((child, next_sem_depth, raw_depth + 1));
+                    siblings += 1;
                 }
             }
 
@@ -390,13 +430,14 @@ impl UiaContext {
         }
     }
 
-    unsafe fn cached_string(el: &IUIAutomationElement, prop: UIA_PROPERTY_ID) -> String {
+    unsafe fn cached_value(el: &IUIAutomationElement) -> Option<String> {
         unsafe {
-            el.GetCachedPropertyValue(prop)
-                .ok()
-                .and_then(|v| BSTR::try_from(&v).ok())
-                .map(|b| b.to_string())
-                .unwrap_or_default()
+            let value = el.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok()?;
+            // Variant conversion can coerce missing data to an empty string.
+            if value.as_raw().Anonymous.Anonymous.vt != windows::Win32::System::Variant::VT_BSTR.0 {
+                return None;
+            }
+            BSTR::try_from(&value).ok().map(|b| b.to_string())
         }
     }
 
@@ -435,10 +476,15 @@ impl UiaContext {
             let has_value = Self::cached_bool(el, UIA_IsValuePatternAvailablePropertyId);
             let is_password = matches!(el.CachedIsPassword(), Ok(b) if b.as_bool())
                 || (has_value && !explicitly_not_password);
+            let mut states = Vec::new();
             let value = if !has_value {
                 String::new()
             } else if explicitly_not_password {
-                Self::cached_string(el, UIA_ValueValuePropertyId)
+                let read = Self::cached_value(el);
+                if read.as_deref() == Some("") {
+                    states.push("value_empty".into());
+                }
+                read.unwrap_or_default()
             } else {
                 "[PASSWORD]".to_string()
             };
@@ -466,7 +512,6 @@ impl UiaContext {
                 return None;
             }
 
-            let mut states = Vec::new();
             if is_password {
                 states.push("password".to_string());
             }

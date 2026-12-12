@@ -75,7 +75,7 @@ def _field_status(check: Expectation, el: UiElement) -> str:
             return "unavailable"
         ok = f"checked={str(check['checked']).lower()}" in el.states
     else:
-        if "value" not in el.patterns or not el.value:
+        if "value" not in el.patterns or (not el.value and "value_empty" not in el.states):
             return "unavailable"
         ok = el.value == check["value"]
     return "verified" if ok else "mismatch"

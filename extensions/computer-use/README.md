@@ -120,6 +120,10 @@ On Windows, enable `ICODE_CUA_LOCAL_REFRESH=true` together with incremental repl
 
 ### Verified preparation and stable selectors
 
+On Windows use the exact app identifier or executable name, ignoring case. Titles never select a process. A window token and app identifier must agree if both are supplied. Use a window token to address one window of a process.
+
+Text waits and post-action refreshes reuse the last observation limits for the same window. A skipped subtree or unreadable traversal edge makes the view incomplete. The truncation count is a lower bound. Incomplete views cannot prove a fresh receipt. Only a successful empty UIA string read sets the `value_empty` state. An empty value without this evidence remains unavailable for checks.
+
 When the Windows helper advertises `checkpoint` and `ref_check`, use one `computer_act` to activate a preparation control, verify an intermediate status and fill the form. Supply the current `view_id` and use the original field refs. For example, when a preparation click should reveal a status label reading Ready, send:
 
 ```json

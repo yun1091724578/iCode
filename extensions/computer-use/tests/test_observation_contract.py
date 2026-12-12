@@ -361,3 +361,16 @@ def test_adoption_distinguishes_request_from_verified_delivery():
     assert counts["checkpoint_dispatched"] == 2
     assert counts["checkpoint_confirmed"] == 2
     assert counts["verified_batches"] == 0 and counts["proposals"] == 1
+
+
+def test_empty_requires_positive_value_evidence_and_receipts_need_complete_history():
+    before = replace(BASE, elements=(EDIT,), truncated_elements=1)
+    assert verify_outcome(CHECKS[2:], before, outcome(BASE)).checks == ("unavailable",)
+    for states, expected in [
+        (("value_empty",), "verified"),
+        ((), "unavailable"),
+        (("password", "value_empty"), "unavailable"),
+    ]:
+        el = replace(EDIT, value="", states=states)
+        checks = verify_outcome([{"role": "edit", "value": ""}], BASE, outcome(replace(BASE, elements=(el,))))
+        assert checks.checks == (expected,)

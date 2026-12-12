@@ -325,7 +325,7 @@ async def test_real_helper_checkpoint_verifies_continuation_identity(tmp_path: P
                 assert not result.batch_complete
                 assert oracle["toggles"] == oracle["changes"] == 0
                 if scenario == "prefix":
-                    assert result.steps[-1].error_code == "blocked"
+                    assert result.steps[-1].error_code == "timeout"
                 elif scenario == "replace":
                     assert oracle["replaced"] and result.steps[-1].error_code == "stale_ref", result.steps
                 else:
@@ -376,6 +376,65 @@ async def test_real_helper_delayed_creation_and_verified_identity(tmp_path: Path
             assert any(
                 e.role == "edit" and e.source_ref == steps[-1].ref and e.ref != e.source_ref
                 for e in result.state.elements
+            )
+    finally:
+        await driver.close()
+
+
+@pytest.mark.parametrize("scenario", ["nested", "wide", "siblings"])
+async def test_real_helper_sampling_evidence(tmp_path: Path, scenario: str) -> None:
+    from desktop_fixture import desktop_fixture
+
+    from icode_computer_use.protocol import validate_steps
+    from icode_computer_use.verification import verify_outcome
+
+    cfg = ComputerConfig(helper_path=str(_require_real_helper()), block_system_input=True, semantic_continuation=True)
+    driver = HelperDriver(Owner(("sampling", "session", ""), "session", 0.0), cfg)
+    await driver.start()
+    try:
+        async with desktop_fixture(tmp_path, scenario) as (title, _):
+            (target,) = [w for w in (await driver.list_apps()).windows if w.title == title]
+
+            async def observe(depth: int):
+                return (
+                    await driver.observe(
+                        ObserveRequest(mode="ui_tree", window_id=target.window_id, max_depth=depth, max_elements=300)
+                    )
+                ).state
+
+            state = await observe(1 if scenario == "nested" else 14)
+            if scenario == "siblings":
+                assert state.truncated_elements and len(state.elements) <= 256
+                return
+            if scenario == "nested":
+                # A same-window refresh must not silently broaden a partial sample.
+                waited = await driver.act(validate_steps([{"op": "wait_text", "text": "Ready for automation"}]))
+                assert waited.batch_complete and waited.state.truncated_elements
+                full = await observe(2)
+                assert any(e.name == "Submitted 123" for e in full.elements) and not full.truncated_elements
+                assert all(e.name != "Submitted 123" for e in state.elements)
+                assert state.truncated_elements
+                return
+            (edit,) = [e for e in state.elements if e.role == "edit"]
+            assert state.elements.index(edit) >= 150 and not state.truncated_elements
+            steps = validate_steps(
+                [
+                    {"op": "wait_text", "text": "Ready for automation"},
+                    {"op": "type", "ref": edit.ref, "clear": True, "text": "temporary"},
+                ],
+                view_id=state.view_id,
+            )
+            result = await driver.act(steps)
+            assert result.batch_complete, result.steps
+            assert len(result.state.elements) > 150 and not result.state.truncated_elements
+            (current,) = [e for e in result.state.elements if e.role == "edit"]
+            assert current.value == "temporary"
+            clear = validate_steps(
+                [{"op": "type", "ref": current.ref, "text": "", "clear": True}], view_id=result.state.view_id
+            )
+            cleared = await driver.act(clear)
+            assert verify_outcome([{"role": "edit", "value": ""}], result.state, cleared).checks == ("verified",), (
+                cleared.steps
             )
     finally:
         await driver.close()

@@ -22,34 +22,39 @@ fn blocked() -> HelperError {
     )
 }
 
+fn unique_label<'a>(
+    elements: impl Iterator<Item = &'a UiElement>,
+    text: &str,
+) -> Result<bool, HelperError> {
+    match elements
+        .filter(|el| el.role == "text" && el.name == text)
+        .take(2)
+        .count()
+    {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(HelperError::new("blocked", "Ambiguous checkpoint label.")),
+    }
+}
+
 impl Condition<'_> {
     pub fn ready(&self, sample: &Sample) -> Result<bool, HelperError> {
-        let needle = self.text.trim().to_lowercase();
-        let matches_text = sample.entries.iter().any(|(e, _)| {
-            (self.role.is_empty() || self.role.eq_ignore_ascii_case(&e.role))
-                && (e.name.to_lowercase().contains(&needle)
-                    || e.value.to_lowercase().contains(&needle))
-        });
         let Some(steps) = self.continuation else {
-            return Ok(matches_text);
+            let needle = self.text.trim().to_lowercase();
+            return Ok(sample.entries.iter().any(|(e, _)| {
+                (self.role.is_empty() || self.role.eq_ignore_ascii_case(&e.role))
+                    && (e.name.to_lowercase().contains(&needle)
+                        || e.value.to_lowercase().contains(&needle))
+            }));
         };
         if sample.truncated != 0 {
-            return Err(blocked());
-        }
-        if !matches_text {
-            return Ok(false);
-        }
-        if sample
-            .entries
-            .iter()
-            .filter(|(el, _)| el.role == "text" && el.name == self.text)
-            .count()
-            != 1
-        {
             return Err(HelperError::new(
                 "blocked",
-                "Checkpoint requires one exact status label on a complete view.",
+                "Checkpoint requires a complete view.",
             ));
+        }
+        if !unique_label(sample.entries.iter().map(|(el, _)| el), self.text)? {
+            return Ok(false);
         }
         for step in steps.iter().filter(|s| !s.new_role.is_empty()) {
             let mut items = sample.entries.iter().filter(|(el, _)| matches(el, step));
@@ -102,4 +107,25 @@ pub(super) fn resolve(
         bindings.push((step.ref_id.clone(), field.clone()));
     }
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_label_can_arrive_after_a_partial_match() {
+        let label = |name: &str| UiElement {
+            role: "text".into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let labels = [label("Not Ready"), label("Ready"), label("Ready")];
+        assert!(!unique_label(labels[..1].iter(), "Ready").unwrap());
+        assert!(unique_label(labels[..2].iter(), "Ready").unwrap());
+        assert_eq!(
+            unique_label(labels.iter(), "Ready").unwrap_err().code,
+            "blocked"
+        );
+    }
 }

@@ -24,15 +24,15 @@ use crate::platform::{
     ActResult, AppActionResult, ClipboardResult, DesktopPlatform, ObserveResult,
 };
 use crate::protocol::{
-    ActParams, AppParams, Bounds, ClipboardParams, DEFAULT_UIA_DEPTH, DesktopState, HelloParams,
-    HelperError, MAX_UIA_DEPTH, ObserveParams, StepInput, StepReport, WaitParams, WindowInfo,
+    ActParams, AppParams, Bounds, ClipboardParams, DesktopState, HelloParams, HelperError,
+    MAX_UIA_DEPTH, ObserveParams, StepInput, StepReport, WaitParams, WindowInfo,
 };
 
 use self::capture::capture_png;
 use self::input::InputController;
 use self::uia::{
-    PublishedView, Sample, StoredRef, UiaContext, has_keyboard_focus, query_live_bounds,
-    try_uia_focus, try_uia_invoke, try_uia_set_value,
+    PublishedView, Sample, SampleLimits, StoredRef, UiaContext, has_keyboard_focus,
+    query_live_bounds, try_uia_focus, try_uia_invoke, try_uia_set_value,
 };
 use self::windows_util::{
     detect_host_ancestor_pids, enable_dpi_awareness, enumerate_windows, enumerate_windows_checked,
@@ -272,6 +272,12 @@ impl PolicyGuard {
     }
 }
 
+// A caption is application-controlled content, never process identity.
+fn matches_process(info: &WindowInfo, name: &str) -> bool {
+    let token = name.trim().to_lowercase();
+    !token.is_empty() && (info.app_id == token || info.process_name.to_lowercase() == token)
+}
+
 fn normalize_app_token(raw: &str) -> String {
     let cleaned = raw
         .trim()
@@ -415,31 +421,20 @@ impl PlatformBackend {
         app_name: &str,
         windows: &[WindowInfo],
     ) -> Option<(HWND, WindowInfo)> {
+        let name = if app_id.is_empty() { app_name } else { app_id };
         if !window_id.is_empty() {
             let (hwnd, expected_pid, expected_ctime) = parse_window_token(window_id)?;
             if !verify_window_identity(hwnd, expected_pid, expected_ctime) {
                 return None;
             }
-            if let Some(info) = windows
+            let info = windows
                 .iter()
                 .find(|w| w.window_id.eq_ignore_ascii_case(window_id))
-            {
-                return Some((hwnd, info.clone()));
-            }
-            let fg = foreground_hwnd().unwrap_or(hwnd);
-            let info = window_info_for_hwnd(hwnd, fg, false)?;
-            return Some((hwnd, info));
+                .cloned()
+                .or_else(|| window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or(hwnd), false))?;
+            return (name.is_empty() || matches_process(&info, name)).then_some((hwnd, info));
         }
-        let needle = if app_id.is_empty() { app_name } else { app_id }
-            .trim()
-            .to_lowercase();
-        let needle_clean = normalize_app_token(&needle);
-        if !needle_clean.is_empty()
-            && let Some(info) = windows.iter().find(|w| {
-                w.app_id.to_lowercase() == needle_clean
-                    || w.process_name.to_lowercase() == needle
-                    || w.title.to_lowercase().contains(&needle_clean)
-            })
+        if let Some(info) = windows.iter().find(|w| matches_process(w, name))
             && let Some((hwnd, pid, ctime)) = parse_window_token(&info.window_id)
             && verify_window_identity(hwnd, pid, ctime)
         {
@@ -452,8 +447,7 @@ impl PlatformBackend {
         &mut self,
         app_id: &str,
         window_id: &str,
-        max_depth: usize,
-        max_elements: usize,
+        requested: Option<SampleLimits>,
         strict_target: bool,
         cancel: &AtomicBool,
     ) -> Result<(DesktopState, Option<HWND>), HelperError> {
@@ -499,19 +493,17 @@ impl PlatformBackend {
             return Ok((state, None));
         }
 
+        let limits = requested.unwrap_or_else(|| self.view.limits_for(&win_info.window_id));
         state.target_window_id = win_info.window_id.clone();
         self.last_target_window = Some(win_info.clone());
         self.watch = None;
         if self.local_refresh {
             self.watch = events::Watch::start(win_info.pid, &win_info.window_id);
         }
-        match self
-            .uia
-            .sample_window(hwnd, &win_info, max_depth, max_elements, cancel)
-        {
+        match self.uia.sample_window(hwnd, &win_info, limits, cancel) {
             Ok(sample) => {
                 state.truncated_elements = sample.truncated;
-                state.elements = self.view.publish(sample);
+                state.elements = self.view.publish(sample, &state.target_window_id);
             }
             Err(err) => {
                 self.view.invalidate();
@@ -550,6 +542,7 @@ impl PlatformBackend {
                 "Text wait requires nonempty text.",
             ));
         }
+        let limits = self.view.limits_for(&target.window_id);
         let existing = self
             .watch
             .as_ref()
@@ -566,9 +559,7 @@ impl PlatformBackend {
             if !verify_window_identity(hwnd, pid, created) {
                 return Err(HelperError::new("not_found", "Text wait target changed."));
             }
-            let sample = self
-                .uia
-                .sample_window(hwnd, &target, DEFAULT_UIA_DEPTH, 150, cancel)?;
+            let sample = self.uia.sample_window(hwnd, &target, limits, cancel)?;
             if condition.ready(&sample)? {
                 return Ok((target, sample, wakes));
             }
@@ -694,7 +685,7 @@ impl PlatformBackend {
                 return Err(make_err("stale_ref", "Target window is no longer visible."));
             };
             if (!step.window_id.is_empty() && !step.window_id.eq_ignore_ascii_case(&info.window_id))
-                || (!step.app_id.is_empty() && normalize_app_token(&step.app_id) != info.app_id)
+                || (!step.app_id.is_empty() && !matches_process(&info, &step.app_id))
             {
                 return Err(make_err(
                     "stale_ref",
@@ -1049,8 +1040,10 @@ impl DesktopPlatform for PlatformBackend {
             self.observe_state(
                 &params.app_id,
                 &params.window_id,
-                params.max_depth.clamp(1, MAX_UIA_DEPTH),
-                params.max_elements.clamp(10, 300),
+                Some(SampleLimits {
+                    depth: params.max_depth.clamp(1, MAX_UIA_DEPTH),
+                    elements: params.max_elements.clamp(10, 300),
+                }),
                 true,
                 cancel,
             )?
@@ -1361,7 +1354,7 @@ impl DesktopPlatform for PlatformBackend {
         } else if let Some((sample, reads, hits)) = local {
             let mut state = self.base_state(self.visible_windows());
             state.target_window_id = baseline[0].window_id.clone();
-            state.elements = self.view.publish(sample);
+            state.elements = self.view.publish(sample, &state.target_window_id);
             state.refresh = format!("local:{reads}/{} events={hits}", baseline.len());
             state
         } else {
@@ -1370,16 +1363,9 @@ impl DesktopPlatform for PlatformBackend {
                 .as_ref()
                 .map(|w| (w.app_id.clone(), w.window_id.clone()))
                 .unwrap_or_default();
-            self.observe_state(
-                &target_app,
-                &target_win,
-                DEFAULT_UIA_DEPTH,
-                150,
-                false,
-                cancel,
-            )
-            .map(|(s, _)| s)
-            .unwrap_or_else(|_| self.base_state(self.visible_windows()))
+            self.observe_state(&target_app, &target_win, None, false, cancel)
+                .map(|(s, _)| s)
+                .unwrap_or_else(|_| self.base_state(self.visible_windows()))
         };
 
         self.uia
@@ -1423,14 +1409,7 @@ impl DesktopPlatform for PlatformBackend {
             thread::sleep(Duration::from_millis(250));
             let no_cancel = AtomicBool::new(false);
             let (state, _) = self
-                .observe_state(
-                    &params.app_id,
-                    "",
-                    DEFAULT_UIA_DEPTH,
-                    150,
-                    false,
-                    &no_cancel,
-                )
+                .observe_state(&normalize_app_token(target), "", None, false, &no_cancel)
                 .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
             return Ok(AppActionResult {
                 state,
@@ -1455,14 +1434,7 @@ impl DesktopPlatform for PlatformBackend {
         thread::sleep(Duration::from_millis(80));
         let no_cancel = AtomicBool::new(false);
         let (state, _) = self
-            .observe_state(
-                &info.app_id,
-                &info.window_id,
-                DEFAULT_UIA_DEPTH,
-                150,
-                false,
-                &no_cancel,
-            )
+            .observe_state(&info.app_id, &info.window_id, None, false, &no_cancel)
             .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
         Ok(AppActionResult { state, warning })
     }
@@ -1540,7 +1512,7 @@ impl DesktopPlatform for PlatformBackend {
                         self.last_target_window = Some(target);
                         state.truncated_elements = sample.truncated;
                         self.watch = None;
-                        state.elements = self.view.publish(sample);
+                        state.elements = self.view.publish(sample, &state.target_window_id);
                         return Ok(AppActionResult {
                             state,
                             warning: String::new(),
@@ -1571,14 +1543,7 @@ impl DesktopPlatform for PlatformBackend {
             )
         };
         let (state, _) = self
-            .observe_state(
-                &params.app_id,
-                &params.window_id,
-                DEFAULT_UIA_DEPTH,
-                150,
-                false,
-                cancel,
-            )
+            .observe_state(&params.app_id, &params.window_id, None, false, cancel)
             .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
         Ok(AppActionResult { state, warning })
     }
@@ -1591,6 +1556,30 @@ impl DesktopPlatform for PlatformBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_selection_ignores_misleading_titles() {
+        let word = WindowInfo {
+            app_id: "winword".into(),
+            process_name: "WINWORD.EXE".into(),
+            title: "Notepad notes".into(),
+            ..Default::default()
+        };
+        let pad = WindowInfo {
+            app_id: "notepad".into(),
+            process_name: "notepad.exe".into(),
+            ..Default::default()
+        };
+        let windows = [word, pad];
+        for name in ["notepad", "NotePad.EXE"] {
+            assert_eq!(
+                windows.iter().position(|w| matches_process(w, name)),
+                Some(1)
+            );
+        }
+        assert!(!matches_process(&windows[0], "notepad"));
+        assert!(!matches_process(&windows[1], "note"));
+    }
 
     #[test]
     fn policy_guard_fails_closed_on_empty_token_and_enforces_exact_allowlist() {

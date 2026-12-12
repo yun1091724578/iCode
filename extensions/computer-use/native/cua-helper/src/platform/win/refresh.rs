@@ -20,7 +20,7 @@ pub(super) fn local(
     if watch.window_id != target.window_id
         || watch.rounds >= 8
         || baseline.is_empty()
-        || baseline.len() > 150
+        || view.incomplete
         || target.is_minimized
     {
         return None;
@@ -29,7 +29,10 @@ pub(super) fn local(
     if changes.reset || changes.names.is_empty() {
         return None;
     }
-    let mut sample = Sample::default();
+    let mut sample = Sample {
+        limits: view.limits_for(&target.window_id),
+        ..Default::default()
+    };
     let mut plan = Vec::with_capacity(baseline.len());
     let mut handles = HashSet::new();
     let mut hits = 0;

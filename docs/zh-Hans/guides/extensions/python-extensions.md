@@ -401,6 +401,8 @@ Windows 下可再设置 `ICODE_CUA_LOCAL_REFRESH=true`，动作后尝试复用�
 
 如需保护提交操作，启动前把 `ICODE_CUA_GUARDED_ACTIONS=Submit Order` 中的按钮名换成实际的无障碍名称。启用后会禁用系统输入，每次点击只能操作一个有名称的控件。再设置 `ICODE_CUA_REQUIRED_CHECKS=edit.value,checkbox.checked` 可强制核对两类字段。支持 `live_guard` 时，将上例的两项检查作为 `require`，和最新 `view_id` 及单次 `click` 一起传入。助手会在点击前再次读取控件。提交后仍需用 `expect` 核对回执。保护范围仅限配置的名称。
 
+在 Windows 上，请使用列表中的应用标识 `app_id`（例如 `notepad`）或进程文件名。窗口标题不参与匹配。同一应用有多个窗口时，用 `window_id` 指定窗口。控件树被截断时，请提高采样深度或元素上限重新观察，再核验新回执。同一窗口的等待和刷新会沿用这两个上限。
+
 如果 `caps` 包含 `checkpoint` 和 `ref_check`，可以在一次 `computer_act` 中先点击准备按钮，再填写当前视图里已有的字段。传入最新 `view_id`，把 `checkpoint` 设为点击后应新出现的完整状态文字，例如 `Ready`。`steps` 里先写一个 `click`，可以停下查看新界面，也可以继续写一到六个 `type`（`clear=true`）或 `set_checked`。省略 `expect` 会自动核验所有赋值。显式提供时须覆盖每个字段。提交前置条件仍须单独提供。工具会在填写前核对状态和控件身份。中断后先查看已执行的步骤，避免重复点击。表单只填写了一部分时，可只补写缺少的字段，并用最新引用核验所有字段。
 
 字段重名或名称会变化时，用 `{"role":"edit","ref":"e2","value":"A12"}` 核验本次写入的原控件，省略 `name`。提交仍须单独调用，`require` 中请换用刷新后的引用。回执用 `role=text` 和 `new_text` 核对，不传旧引用。

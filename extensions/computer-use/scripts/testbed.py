@@ -209,6 +209,7 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
                 if state["clicks"] == 1:
                     inject_transition(hwnd)
                 if scenario in {"dynamic", "ambiguous"}:
+                    user32.SetWindowTextW(handles["status"], "Not Counter=1")
                     user32.SetTimer(hwnd, 42, 350, None)
                 else:
                     reveal_field(hwnd)
@@ -295,6 +296,26 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
     handles["status"] = user32.CreateWindowExW(
         0, "STATIC", "Ready for automation", WS_CHILD | WS_VISIBLE, 20, 18, 440, 24, hwnd, ID_STATUS, hinst, None
     )
+    if scenario == "nested":
+        user32.CreateWindowExW(
+            0, "STATIC", "Submitted 123", WS_CHILD | WS_VISIBLE, 180, 0, 150, 20, handles["status"], 110, hinst, None
+        )
+    if scenario in {"wide", "siblings"}:
+        for n in range(160 if scenario == "wide" else 256):
+            user32.CreateWindowExW(
+                0,
+                "STATIC",
+                f"Row {n}",
+                WS_CHILD | WS_VISIBLE,
+                395 + (n % 2) * 38,
+                50 + n % 12 * 10,
+                35,
+                10,
+                hwnd,
+                500 + n,
+                hinst,
+                None,
+            )
     if scenario not in {"dynamic", "ambiguous"}:
         handles["edit"] = create_edit(hwnd)
     handles["check"] = user32.CreateWindowExW(
@@ -409,7 +430,19 @@ def main() -> int:
     parser.add_argument("--title", default="iCode CUA Testbed")
     parser.add_argument(
         "--scenario",
-        choices=["normal", "modal", "passive", "replace", "orders", "natural", "dynamic", "ambiguous"],
+        choices=[
+            "normal",
+            "modal",
+            "passive",
+            "replace",
+            "orders",
+            "natural",
+            "dynamic",
+            "ambiguous",
+            "nested",
+            "wide",
+            "siblings",
+        ],
         default="normal",
     )
     parser.add_argument("--timeout", type=float, default=60.0)
